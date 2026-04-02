@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Mini MOBA JS</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #222; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; background: #3a5c3a; } /* Цвет травы */
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: white;
+            pointer-events: none;
+            text-shadow: 1px 1px 2px black;
+        }
+        .bar-container {
+            width: 200px;
+            height: 20px;
+            background: #444;
+            border: 2px solid #000;
+            margin-bottom: 5px;
+            position: relative;
+        }
+        .bar-fill { height: 100%; transition: width 0.2s; }
+        #hp-bar { background: #e74c3c; width: 100%; }
+        #xp-bar { background: #3498db; width: 0%; }
+        #stats { font-size: 18px; font-weight: bold; }
+        #game-over {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 48px;
+            font-weight: bold;
+            display: none;
+            text-align: center;
+            background: rgba(0,0,0,0.8);
+            padding: 20px;
+            border-radius: 10px;
+        }
+        button {
+            pointer-events: auto;
+            padding: 10px 20px;
+            font-size: 20px;
+            cursor: pointer;
+            background: #f1c40f;
+            border: none;
+            border-radius: 5px;
+            margin-top: 10px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <div class="bar-container"><div id="hp-bar" class="bar-fill"></div></div>
+    <div class="bar-container"><div id="xp-bar" class="bar-fill"></div></div>
+    <div id="stats">Золото: <span id="gold">0</span> | Уровень: <span id="level">1</span></div>
+    <div style="margin-top: 10px; font-size: 14px; opacity: 0.8;">ЛКМ: Движение/Атака</div>
+</div>
+
+<div id="game-over">
+    <div id="go-message">ПОБЕДА!</div>
+    <button onclick="location.reload()">Играть снова</button>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<script>
+/**
+ * MINI MOBA ENGINE
+ * Основные сущности: Hero, Minion, Tower, Projectile, Particle
+ */
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// Настройка размера экрана
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+// Константы игры
+const TEAM_PLAYER = 'player';
+const TEAM_ENEMY = 'enemy';
+
+// Утилиты
+function getDistance(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function clamp(val, min, max) {
+    return Math.max(min, Math.min(max, val));
+}
+
+// Классы игровых объектов
+class Entity {
+    constructor(x, y, radius, color, team, hp, damage) {
+        this.x = x;
+        this.y = y;
+        this.radius = radius;
+        this.color = color;
+        this.team = team;
+        this.maxHp = hp;
+        this.hp = hp;
+        this.damage = damage;
+        this.dead = false;
+        this.attackRange = 150;
+        this.attackCooldown = 0;
+        this.attackSpeed = 60; // Кадров между атаками
+        this.speed = 0;
+        this.target = null;
+        this.goldValue = 10;
+        this.xpValue = 10;
+    }
+
+    update() {
+        if (this.dead) return;
+
+        // Кулдаун атаки
+        if (this.attackCooldown > 0) this.attackCooldown--;
+
+        // Логика поведения
+        this.ai();
+
+        // Движение к цели
+        if (this.target && !this.target.dead) {
+            const dist = getDistance(this, this.target);
+            
+            if (dist <= this.attackRange + this.target.radius) {
+                // Атака
+                if (this.attackCooldown <= 0) {
+                    this.attack(this.target);
+                }
+                this.target = null; // Стоп после удара, если цель мертва или далеко
+            } else {
+                // Движение
+                const angle = Math.atan2(this.target.y - this.y, this.target.x - this.x);
+                this.x += Math.cos(angle) * this.speed;
+                this.y += Math.sin(angle) * this.speed;
+            }
+        } else {
+            this.target = null;
+        }
+    }
+
+    ai() {
+        // Базовый ИИ: искать ближайшего врага
+        if (!this.target || this.target.dead) {
+            let nearest = null;
+            let minDist = Infinity;
+            
+            entities.forEach(e => {
+                if (e.team !== this.team && !e.dead) {
+                    const d = getDistance(this, e);
+                    if (d < minDist) {
+                        minDist = d;
+                        nearest = e;
+                    }
+                }
+            });
+
+            // Приоритет башни для миньонов, если она есть в радиусе
+            if (this.team === TEAM_ENEMY) {
+                 const tower = entities.find(e => e.type === 'tower' && e.team === TEAM_PLAYER);
+                 if (tower && !tower.dead) {
+                     const dTower = getDistance(this, tower);
+                     if (dTower < minDist + 200) { // Агро радиус
+                         nearest = tower;
+                     }
+                 }
+            }
+
+            this.target = nearest;
+        }
+    }
+
+    attack(target) {
+        this.attackCooldown = this.attackSpeed;
+        projectiles.push(new Projectile(this.x, this.y, target, this.damage, this.team));
+    }
+
+    takeDamage(amount) {
+        this.hp -= amount;
+        if (this.hp <= 0) {
+            this.hp = 0;
+            this.dead = true;
+            this.onDeath();
+        }
+    }
+
+    onDeath() {
+        // Эффект смерти
+        for(let i=0; i<5; i++) {
+            particles.push(new Particle(this.x, this.y, this.color));
+        }
+        
+        if (this.team === TEAM_ENEMY) {
+            player.gainGold(this.goldValue);
+            player.gainXp(this.xpValue);
+        } else if (this.team === TEAM_PLAYER && this.type === 'hero') {
+            endGame(false);
+        } else if (this.type === 'tower') {
+            if (this.team === TEAM_PLAYER) endGame(false);
+            else endGame(true);
+        }
+    }
+
+    draw() {
+        if (this.dead) return;
+        
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+        ctx.fillStyle = this.color;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#000';
+        ctx.stroke();
+
+        // Полоска здоровья
+        const hpPercent = this.hp / this.maxHp;
+        ctx.fillStyle = 'red';
+        ctx.fillRect(this.x - 15, this.y - this.radius - 10, 30, 4);
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(this.x - 15, this.y - this.radius - 10, 30 * hpPercent, 4);
+    }
+}
+
+class Hero extends Entity {
+    constructor(x, y) {
+        super(x, y, 20, '#3498db', TEAM_PLAYER, 500, 40);
+        this.type = 'hero';
+        this.speed = 4;
+        this.attackRange = 120;
+        this.level = 1;
+        this.xp = 0;
+        this.xpToNext = 100;
+        this.gold = 0;
+        this.moveTarget = null;
+    }
+
+    update() {
+        // Управление игроком
+        if (this.moveTarget) {
+            const dist = getDistance(this, this.moveTarget);
+            if (dist > 5) {
+                const angle = Math.atan2(this.moveTarget.y - this.y, this.moveTarget.x - this.x);
+                this.x += Math.cos(angle) * this.speed;
+                this.y += Math.sin(angle) * this.speed;
+            } else {
+                this.moveTarget = null;
+            }
+        }
+
+        // Авто-атака ближайшего врага если не движемся к точке клика далеко
+        if (!this.moveTarget || getDistance(this, this.moveTarget) < 50) {
+             super.update(); // Стандартный ИИ поиска цели
+        } else {
+            // Если идем куда-то далеко, просто идем
+            this.target = null;
+        }
+        
+        // Обновление UI
+        updateUI();
+    }
+
+    gainGold(amount) {
+        this.gold += amount;
+        document.getElementById('gold').innerText = this.gold;
+    }
+
+    gainXp(amount) {
+        this.xp += amount;
+        if (this.xp >= this.xpToNext) {
+            this.levelUp();
+        }
+        const xpPercent = (this.xp / this.xpToNext) * 100;
+        document.getElementById('xp-bar').style.width = xpPercent + '%';
+    }
+
+    levelUp() {
+        this.level++;
+        this.xp = 0;
+        this.xpToNext = Math.floor(this.xpToNext * 1.5);
+        this.maxHp += 100;
+        this.hp = this.maxHp;
+        this.damage += 10;
+        document.getElementById('level').innerText = this.level;
+        
+        // Визуальный эффект
+        for(let i=0; i<20; i++) {
+            particles.push(new Particle(this.x, this.y, '#f1c40f'));
+        }
+    }
+    
+    // Переопределяем клик для героя
+    clickAction(x, y) {
+        // Проверяем, кликнули ли мы во врага
+        let clickedEnemy = null;
+        entities.forEach(e => {
+            if (e.team === TEAM_ENEMY && !e.dead && getDistance({x,y}, e) < e.radius + 5) {
+                clickedEnemy = e;
+            }
+        });
+
+        if (clickedEnemy) {
+            this.target = clickedEnemy;
+            this.moveTarget = null;
+        } else {
+            this.moveTarget = {x, y};
+            this.target = null;
+        }
+    }
+}
+
+class Tower extends Entity {
+    constructor(x, y, team) {
+        super(x, y, 30, team === TEAM_PLAYER ? '#2ecc71' : '#e74c3c', team, 2000, 80);
+        this.type = 'tower';
+        this.attackRange = 250;
+        this.attackSpeed = 40;
+        this.speed = 0; // Башни не ходят
+    }
+    
+    ai() {
+        // Башни всегда стреляют в ближайшего врага
+        if (!this.target || this.target.dead) {
+            let nearest = null;
+            let minDist = this.attackRange;
+            
+            entities.forEach(e => {
+                if (e.team !== this.team && !e.dead) {
+                    const d = getDistance(this, e);
+                    if (d < minDist) {
+                        minDist = d;
+                        nearest = e;
+                    }
+                }
+            });
+            this.target = nearest;
+        }
+    }
+}
+
+class Minion extends Entity {
+    constructor(x, y, team) {
+        const color = team === TEAM_PLAYER ? '#34495e' : '#c0392b';
+        super(x, y, 12, color, team, 100, 15);
+        this.type = 'minion';
+        this.speed = 2;
+        this.goldValue = 5;
+        this.xpValue = 5;
+    }
+}
+
+class Projectile {
+    constructor(x, y, target, damage, team) {
+        this.x = x;
+        this.y = y;
+        this.target = target;
+        this.damage = damage;
+        this.team = team;
+        this.speed = 8;
+        this.active = true;
+    }
+
+    update() {
+        if (this.target.dead) {
+            this.active = false;
+            return;
+        }
+        
+        const dist = getDistance(this, this.target);
+        if (dist < this.target.radius + 5) {
+            this.target.takeDamage(this.damage);
+            this.active = false;
+            // Эффект попадания
+            for(let i=0; i<3; i++) particles.push(new Particle(this.x, this.y, '#fff'));
+        } else {
+            const angle = Math.atan2(this.target.y - this.y, this.target.x - this.x);
+            this.x += Math.cos(angle) * this.speed;
+            this.y += Math.sin(angle) * this.speed;
+        }
+    }
+
+    draw() {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, 4, 0, Math.PI * 2);
+        ctx.fillStyle = '#f1c40f';
+        ctx.fill();
+    }
+}
+
+class Particle {
+    constructor(x, y, color) {
+        this.x = x;
+        this.y = y;
+        this.color = color;
+        const angle = Math.random() * Math.PI * 2;
+        const speed = Math.random() * 3;
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+        this.life = 1.0;
+        this.decay = 0.05;
+    }
+    
+    update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.life -= this.decay;
+    }
+    
+    draw() {
+        ctx.globalAlpha = this.life;
+        ctx.fillStyle = this.color;
+        ctx.fillRect(this.x, this.y, 4, 4);
+        ctx.globalAlpha = 1.0;
+    }
+}
+
+// Инициализация игры
+let entities = [];
+let projectiles = [];
+let particles = [];
+let player;
+let gameActive = true;
+let frameCount = 0;
+
+function init() {
+    entities = [];
+    projectiles = [];
+    particles = [];
+    gameActive = true;
+    document.getElementById('game-over').style.display = 'none';
+    
+    // Создание игрока
+    player = new Hero(100, canvas.height / 2);
+    entities.push(player);
+
+    // Создание базы игрока (Башня)
+    entities.push(new Tower(50, canvas.height / 2, TEAM_PLAYER));
+
+    // Создание вражеской базы (Башня)
+    entities.push(new Tower(canvas.width - 50, canvas.height / 2, TEAM_ENEMY));
+}
+
+// Спавн миньонов
+function spawnMinions() {
+    if (frameCount % 180 === 0) { // Каждые 3 секунды (при 60 FPS)
+        // Волна игрока
+        for(let i=0; i<3; i++) {
+            setTimeout(() => {
+                if(!gameActive) return;
+                entities.push(new Minion(150, (canvas.height/2) - 40 + (i*30), TEAM_PLAYER));
+            }, i * 500);
+        }
+        // Волна врага
+        for(let i=0; i<3; i++) {
+            setTimeout(() => {
+                if(!gameActive) return;
+                entities.push(new Minion(canvas.width - 150, (canvas.height/2) - 40 + (i*30), TEAM_ENEMY));
+            }, i * 500);
+        }
+    }
+}
+
+function updateUI() {
+    const hpPercent = (player.hp / player.maxHp) * 100;
+    document.getElementById('hp-bar').style.width = hpPercent + '%';
+}
+
+function endGame(win) {
+    gameActive = false;
+    const msg = document.getElementById('go-message');
+    msg.innerText = win ? "ПОБЕДА! Вражеская база уничтожена!" : "ПОРАЖЕНИЕ! Ваша база пала.";
+    msg.style.color = win ? "#2ecc71" : "#e74c3c";
+    document.getElementById('game-over').style.display = 'block';
+}
+
+// Обработка ввода
+window.addEventListener('mousedown', (e) => {
+    if (!gameActive) return;
+    const rect = canvas.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    
+    player.clickAction(mouseX, mouseY);
+    
+    // Эффект клика
+    particles.push(new Particle(mouseX, mouseY, '#fff'));
+});
+
+window.addEventListener('resize', () => {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    // Перепозиционирование баз при ресайзе (упрощенно)
+    if(entities.length > 0) {
+        entities[1].x = 50; 
+        entities[1].y = canvas.height/2;
+        entities[2].x = canvas.width - 50;
+        entities[2].y = canvas.height/2;
+        if(player) {
+            player.y = canvas.height/2;
+        }
+    }
+});
+
+// Главный цикл
+function loop() {
+    if (!gameActive) {
+        // Рисуем последний кадр поверх
+        requestAnimationFrame(loop);
+        return;
+    }
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Отрисовка линии (дороги)
+    ctx.fillStyle = '#5d4037'; // Цвет земли
+    ctx.fillRect(0, (canvas.height/2) - 60, canvas.width, 120);
+    
+    // Отрисовка зоны реки/разделения
+    ctx.strokeStyle = '#4caf50';
+    ctx.beginPath();
+    ctx.moveTo(0, canvas.height/2);
+    ctx.lineTo(canvas.width, canvas.height/2);
+    ctx.stroke();
+
+    spawnMinions();
+
+    // Обновление и отрисовка сущностей
+    // Сортировка по Y для псевдо-3D перекрытия
+    entities.sort((a, b) => a.y - b.y);
+
+    entities.forEach(e => {
+        e.update();
+        e.draw();
+    });
+
+    // Снаряды
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+        let p = projectiles[i];
+        p.update();
+        p.draw();
+        if (!p.active) projectiles.splice(i, 1);
+    }
+
+    // Частицы
+    for (let i = particles.length - 1; i >= 0; i--) {
+        let p = particles[i];
+        p.update();
+        p.draw();
+        if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    // Очистка мертвых сущностей (кроме башен и героя, чтобы не ломать логику спавна, но можно оптимизировать)
+    // Для простоты оставляем их в массиве с флагом dead, они не рисуются и не обновляются
+    
+    frameCount++;
+    requestAnimationFrame(loop);
+}
+
+// Старт
+init();
+loop();
+
+</script>
+</body>
+</html>
